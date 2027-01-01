@@ -1,0 +1,191 @@
+name: Render Video
+
+on:
+  workflow_dispatch:
+    inputs:
+      project:
+        description: "Folder proyek relatif dari root repo (mis. code/examples/03_tilapia_aeration atau code/projects/01_topik)"
+        required: true
+        default: "code/examples/03_tilapia_aeration"
+      mode:
+        description: "Mode render"
+        type: choice
+        options:
+          - stills
+          - preview
+          - hd
+        default: stills
+      stills:
+        description: "Waktu still dalam detik, dipisah koma (untuk mode stills)"
+        required: false
+        default: "1.5,40,95"
+      tag:
+        description: "Nama versi output (untuk preview/hd, mis. preview_v1 / v1). Kosong = otomatis"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  render:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    env:
+      PROJECT: ${{ github.event.inputs.project }}
+      MODE: ${{ github.event.inputs.mode }}
+      STILLS: ${{ github.event.inputs.stills }}
+      TAG: ${{ github.event.inputs.tag }}
+      LIBGL_ALWAYS_SOFTWARE: "1"
+      GALLIUM_DRIVER: llvmpipe
+      PYTHONUNBUFFERED: "1"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Dependensi sistem
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            ffmpeg xvfb fonts-dejavu-core \
+            libx11-6 libxi6 libxxf86vm1 libxfixes3 libxrender1 libxrandr2 libxkbcommon0 libsm6 \
+            libgl1 libegl1 libgles2 libgl1-mesa-dri libglx-mesa0 libegl-mesa0 mesa-utils
+
+      - name: Cache Blender
+        id: cache-blender
+        uses: actions/cache@v4
+        with:
+          path: .blender
+          key: blender-5.3.1-linux-x64
+
+      - name: Unduh Blender 5.3.1
+        if: steps.cache-blender.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p .blender
+          curl -fsSL -o /tmp/blender.tar.xz https://download.blender.org/release/Blender5.3/blender-5.3.1-linux-x64.tar.xz
+          tar -xJf /tmp/blender.tar.xz -C .blender --strip-components=1
+          rm -f /tmp/blender.tar.xz
+
+      - name: Siapkan Python, Blender, GL
+        run: |
+          set -euo pipefail
+          (python3 -m venv .venv || (sudo apt-get install -y -qq python3-venv && python3 -m venv .venv))
+          .venv/bin/pip install -q --upgrade pip
+          .venv/bin/pip install -q numpy Pillow
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+          echo "$PWD/.blender" >> "$GITHUB_PATH"
+          echo "$PWD/.blender/blender" > code/blender_path.txt
+          echo "== Versi Blender =="
+          xvfb-run -a -s "-screen 0 1280x1024x24" blender -b --version | head -2
+          echo "== Info GL =="
+          xvfb-run -a -s "-screen 0 1280x1024x24" glxinfo -B | head -12 || true
+
+      - name: Render
+        run: |
+          set -euo pipefail
+          case "$MODE" in
+            stills)
+              echo "== Render still: $STILLS =="
+              xvfb-run -a -s "-screen 0 1280x1024x24" python3 code/tools/blender.py -b -y \
+                --python "$PROJECT/blender/shots.py" -- "$PROJECT" --preview --stills "$STILLS"
+              ;;
+            preview)
+              echo "== Build scene preview =="
+              xvfb-run -a -s "-screen 0 1280x1024x24" python3 code/tools/blender.py -b -y \
+                --python "$PROJECT/blender/shots.py" -- "$PROJECT" --preview --save
+              echo "== Render frames preview =="
+              xvfb-run -a -s "-screen 0 1280x1024x24" python3 code/tools/blender.py -b \
+                "$PROJECT/out/scene_preview.blend" -a
+              echo "== Composite caption =="
+              python3 code/tools/composite.py "$PROJECT" preview
+              ;;
+            hd)
+              echo "== Build scene HD =="
+              xvfb-run -a -s "-screen 0 1280x1024x24" python3 code/tools/blender.py -b -y \
+                --python "$PROJECT/blender/shots.py" -- "$PROJECT" --save
+              echo "== Render frames HD =="
+              xvfb-run -a -s "-screen 0 1280x1024x24" python3 code/tools/blender.py -b \
+                "$PROJECT/out/scene.blend" -a
+              echo "== Composite caption HD =="
+              python3 code/tools/composite.py "$PROJECT" hd
+              ;;
+            *)
+              echo "Mode tidak dikenal: $MODE"; exit 1 ;;
+          esac
+
+      - name: Suara + MP4 + contact sheet
+        if: inputs.mode != 'stills'
+        run: |
+          set -euo pipefail
+          PNAME="$(basename "$PROJECT")"
+          if [ "$MODE" = "preview" ]; then VER="${TAG:-preview_v${{ github.run_number }}}"; else VER="${TAG:-v${{ github.run_number }}}"; fi
+          echo "VER=$VER" >> "$GITHUB_ENV"
+          mkdir -p "$PROJECT/versions/$VER"
+          if [ -f "$PROJECT/audio/vo.wav" ] && [ -f "$PROJECT/sfx_cues.py" ]; then
+            python3 code/tools/mix_sfx.py "$PROJECT" "$MODE" "$VER"
+          else
+            echo "audio/vo.wav atau sfx_cues.py belum ada -> MP4 tanpa suara"
+            if [ "$MODE" = "preview" ]; then
+              cp "$PROJECT/out/comp_preview.mp4" "$PROJECT/versions/$VER/${PNAME}_preview_540x960.mp4"
+            else
+              cp "$PROJECT/out/comp_hd.mp4" "$PROJECT/versions/$VER/${PNAME}_1080x1920.mp4"
+            fi
+          fi
+          if [ "$MODE" = "preview" ]; then VID="$PROJECT/versions/$VER/${PNAME}_preview_540x960.mp4"; else VID="$PROJECT/versions/$VER/${PNAME}_1080x1920.mp4"; fi
+          mkdir -p "$PROJECT/versions/$VER"
+          python3 code/tools/contact_sheet.py "$VID" "$PROJECT/versions/$VER/contact_sheet.jpg" "$PROJECT"
+
+      - name: Kumpulkan hasil
+        if: always()
+        run: |
+          set -u
+          mkdir -p dist
+          if [ -d "$PROJECT/out/stills_preview" ]; then cp -r "$PROJECT/out/stills_preview" dist/; fi
+          if [ -d "$PROJECT/out/stills" ]; then cp -r "$PROJECT/out/stills" dist/; fi
+          if [ -f "$PROJECT/out/comp_preview.mp4" ]; then cp "$PROJECT/out/comp_preview.mp4" dist/; fi
+          if [ -f "$PROJECT/out/comp_hd.mp4" ]; then cp "$PROJECT/out/comp_hd.mp4" dist/; fi
+          if [ -n "${VER:-}" ] && [ -d "$PROJECT/versions/$VER" ]; then cp -r "$PROJECT/versions/$VER" "dist/versions_$VER"; fi
+          if [ -f "$PROJECT/out/timeline.json" ]; then cp "$PROJECT/out/timeline.json" dist/; fi
+          find dist -type f | sort | head -50
+
+      - name: Upload artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: render-${{ github.run_id }}-${{ inputs.mode }}
+          path: dist/
+          if-no-files-found: warn
+
+      - name: Publish ke branch renders
+        if: always()
+        run: |
+          set -u
+          if [ ! -d dist ] || [ -z "$(find dist -type f 2>/dev/null | head -1)" ]; then echo "tidak ada hasil untuk dipublish"; exit 0; fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git fetch origin renders 2>/dev/null && git show-ref --verify --quiet refs/remotes/origin/renders; then
+            git checkout -f -B renders origin/renders
+          else
+            git checkout -f --orphan renders
+            git rm -rf --cached . >/dev/null 2>&1 || true
+            find . -mindepth 1 -maxdepth 1 ! -name .git ! -name dist -exec rm -rf {} +
+          fi
+          RUN="runs/run${GITHUB_RUN_NUMBER}_${MODE}"
+          mkdir -p "$RUN"
+          cp -r dist/. "$RUN/"
+          rm -rf dist
+          git add -A "$RUN"
+          git commit -m "render run #${GITHUB_RUN_NUMBER} (${MODE})" || echo "tidak ada perubahan"
+          git push origin renders
+          echo "Published ke branch renders: $RUN"
+
+      - name: Ringkasan
+        if: always()
+        run: |
+          {
+            echo "### Render $MODE - $PROJECT"
+            echo ""
+            echo "- Run: #${{ github.run_number }}"
+            echo "- Status: ${{ job.status }}"
+            echo "- Hasil di branch \`renders\`: \`runs/run${{ github.run_number }}_${{ inputs.mode }}/\`"
+          } >> "$GITHUB_STEP_SUMMARY"
